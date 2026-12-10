@@ -1,0 +1,56 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
+
+# Build outputs
+build/
+dist/
+out/
+*.o
+*.obj
+*.a
+*.lib
+*.elf
+*.hex
+*.bin
+*.map
+*.lst
+*.lss
+*.sym
+*.d
+
+# Arduino / PlatformIO
+.pio/
+*.ino.cpp
+*.eep
+
+# Python helpers
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.bak
+*.orig
+
+# SolidWorks temporary, lock, and backup files
+~$*.SLD*
+~$*.sld*
+*.SLD*.bak
+*.sld*.bak
+swxJRNL.swj
+swxJRNL.BAK
+Backup of *
+*.stl~
+*.step~
+*.stp~
