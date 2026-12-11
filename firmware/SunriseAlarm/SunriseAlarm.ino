@@ -395,7 +395,7 @@ static inline bool validDt(const DateTime &d) {
 void probeRtc() {
   rtcOk = rtc.begin();
   if (!rtcOk) {
-    Serial.println(F("ERROR: DS3231 not found on D1/D2"));
+    Serial.println(F("ERROR: DS3231 not found on D6/D7"));
     return;
   }
   DateTime d = rtc.now();

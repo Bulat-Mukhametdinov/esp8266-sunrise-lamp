@@ -14,7 +14,7 @@ This project is actively being built in iterative milestones:
 
 ## v0.2 — Encoder Controls, Voice Time Readout & Enclosure Completion (Firmware Ready / Hardware WIP)
 
-- [x] Finalize conflict-free NodeMCU pinout (`D5` LED strip, `D6`/`D7`/`D3` KY-040, `RX`/`D8`/`D4`/`D0` MAX98357A)
+- [x] Finalize conflict-free NodeMCU pinout (`D1`/`D2`/`D3` KY-040, `D5` LED strip, `D6`/`D7` RTC, `D4`/`D8`/`RX`/`D0` MAX98357A)
 - [x] Implement KY-040 rotary encoder driver: dim warm default on turn-on, coupled warmth + brightness dimming, short press to dismiss alarm
 - [x] Change alarm hold behavior to stay on indefinitely until dismissed by button press
 - [x] Build offline 16 kHz IMA ADPCM English voice pack (`tools/` → `voice_data.h`) and I2S playback on long press

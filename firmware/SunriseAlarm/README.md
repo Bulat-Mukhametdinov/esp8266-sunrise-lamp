@@ -7,7 +7,7 @@ Modular Arduino sketch for the NodeMCU ESP8266 bedside sunrise alarm lamp with K
 | File | Purpose |
 | --- | --- |
 | [`SunriseAlarm.ino`](SunriseAlarm.ino) | State machine (`OFF`, `MANUAL`, `SUNRISE_RAMP`, `ALARM_HOLD`), sunrise & lamp curves, EEPROM settings, Serial CLI |
-| [`pins.h`](pins.h) | Pinout definitions (`D5` LEDs, `D6`/`D7`/`D3` encoder, `D1`/`D2` RTC, `D0` amp SD, fixed I2S pins) and defaults |
+| [`pins.h`](pins.h) | Pinout definitions (`D1`/`D2`/`D3` encoder, `D5` LEDs, `D6`/`D7` RTC, `D4`/`D8`/`RX` + optional `D0` MAX98357A) and defaults |
 | [`encoder.h`](encoder.h) | Interrupt-driven quadrature KY-040 driver + debounced short/long button press detector (no external library needed) |
 | [`voice.h`](voice.h) | 4-bit IMA ADPCM decoder, I2S playback with UART0 RX restoration, natural English time phrasing, error chime |
 | [`voice_data.h`](voice_data.h) | Auto-generated `PROGMEM` 16 kHz mono IMA ADPCM voice pack (31 words, ~292 KiB Flash) |

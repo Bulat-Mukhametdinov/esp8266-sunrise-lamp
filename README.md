@@ -33,12 +33,12 @@ With the KY-040 rotary encoder and MAX98357A I2S speaker in v0.2, holding the kn
 | Block | Component | Pins (NodeMCU) | Notes |
 | --- | --- | --- | --- |
 | MCU | NodeMCU ESP8266 (ESP-12E) | — | Main controller; CH340 USB-UART |
-| RTC | DS3231 (`HW-084`) + CR2032 | `D1` (`SCL`), `D2` (`SDA`), `3V3` | I2C timekeeping |
+| RTC | DS3231 (`HW-084`) + CR2032 | `D6` (`SCL`), `D7` (`SDA`), `3V3` | I2C timekeeping |
 | LED Strip | 117 × WS2812B (5 V) | `D5` (`GPIO14`) via 330–470 Ω | Moved off `D4` in v0.2 to free hardware I2S |
 | Power | 5 V 4 A PSU | Direct `+5V` & common `GND` | Firmware caps peak brightness at 70% (~3.1 A) |
 | Strip Plug | GX16 aviation connector | — | Detachable strip power/data feed |
-| Controls | KY-040 rotary encoder | `D6` (`CLK`), `D7` (`DT`), `D3` (`SW`), `3V3` | Must be powered from `3V3`, never `5V` |
-| Audio | MAX98357A I2S amp + 3 W speaker | `RX` (`DIN`), `D8` (`BCLK`), `D4` (`LRC`), `D0` (`SD`) | Hardware I2S; `D0` mutes amp between phrases |
+| Controls | KY-040 rotary encoder | `D1` (`CLK`), `D2` (`DT`), `D3` (`SW`), `3V3` | Straight 0-crossing order; must use `3V3`, never `5V` |
+| Audio | MAX98357A I2S amp + 3 W speaker | `D4` (`LRC`), `D8` (`BCLK`), `RX` (`DIN`), `D0` (`SD`) | Hardware I2S; `5 V` `VIN` safe; `GAIN` left floating (`9 dB`) |
 
 See [hardware/bom.md](hardware/bom.md) and [hardware/wiring.md](hardware/wiring.md) for the complete wiring diagram and power/boot-pin safety notes.
 
