@@ -393,11 +393,40 @@ static inline bool validDt(const DateTime &d) {
 }
 
 void probeRtc() {
+  // Sample idle bus levels before Wire takes over (powered HW-084 pulls both HIGH)
+  pinMode(PIN_RTC_SCL, INPUT);
+  pinMode(PIN_RTC_SDA, INPUT);
+  delayMicroseconds(50);
+  int sclIdle = digitalRead(PIN_RTC_SCL);
+  int sdaIdle = digitalRead(PIN_RTC_SDA);
+
+  Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL);
   rtcOk = rtc.begin();
   if (!rtcOk) {
-    Serial.println(F("ERROR: DS3231 not found on D6/D7"));
-    return;
+    // Fallback: check if SCL and SDA wires were swapped on D6/D7
+    Wire.begin(PIN_RTC_SCL, PIN_RTC_SDA);
+    if (rtc.begin()) {
+      rtcOk = true;
+      Serial.println(F("NOTE: DS3231 found with swapped I2C pins (SDA=D6, SCL=D7)"));
+    } else {
+      Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL);
+      Serial.printf("ERROR: DS3231 not found on D6/D7 (idle levels: D6=%d, D7=%d)\n", sclIdle, sdaIdle);
+      Serial.print(F("I2C scan: "));
+      uint8_t found = 0;
+      for (uint8_t addr = 0x08; addr < 0x78; addr++) {
+        Wire.beginTransmission(addr);
+        if (Wire.endTransmission() == 0) {
+          if (found > 0) Serial.print(F(", "));
+          Serial.printf("0x%02X", addr);
+          found++;
+        }
+      }
+      if (found == 0) Serial.print(F("none"));
+      Serial.println();
+      return;
+    }
   }
+
   DateTime d = rtc.now();
   if (rtc.lostPower() || !validDt(d)) {
     clockBad = true;
