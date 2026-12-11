@@ -1,41 +1,44 @@
-# SunriseAlarm Firmware (v0.1)
+# SunriseAlarm Firmware (v0.2)
 
-Current working Arduino sketch for the NodeMCU ESP8266 bedside sunrise alarm lamp: [SunriseAlarm.ino](SunriseAlarm.ino).
+Modular Arduino sketch for the NodeMCU ESP8266 bedside sunrise alarm lamp with KY-040 rotary encoder control, indefinite alarm hold until dismissed, and offline English voice time readout over MAX98357A I2S.
 
-## Default Behavior
+## Sketch Structure
 
-- **LED strip:** 117 × WS2812B pixels on `D4` (`GPIO2`).
-- **RTC:** DS3231 (`HW-084`) over I2C (`SDA -> D2 / GPIO4`, `SCL -> D1 / GPIO5`).
-- **Alarm time:** `07:00` daily.
-- **Sunrise ramp:** `30` minutes (`06:30:00` → `07:00:00`).
-- **Post-alarm hold:** `5` minutes at peak brightness (`07:00:00` → `07:05:00`), then off.
-- **Max brightness cap:** `70%` (~3.1 A peak at warm white, leaving safety headroom on a 5 V 4 A PSU).
-- **Wi-Fi:** Disabled (`WIFI_OFF` + `forceSleepBegin()`) in v0.1; time is kept exclusively by the DS3231.
+| File | Purpose |
+| --- | --- |
+| [`SunriseAlarm.ino`](SunriseAlarm.ino) | State machine (`OFF`, `MANUAL`, `SUNRISE_RAMP`, `ALARM_HOLD`), sunrise & lamp curves, EEPROM settings, Serial CLI |
+| [`pins.h`](pins.h) | Pinout definitions (`D5` LEDs, `D6`/`D7`/`D3` encoder, `D1`/`D2` RTC, `D0` amp SD, fixed I2S pins) and defaults |
+| [`encoder.h`](encoder.h) | Interrupt-driven quadrature KY-040 driver + debounced short/long button press detector (no external library needed) |
+| [`voice.h`](voice.h) | 4-bit IMA ADPCM decoder, I2S playback with UART0 RX restoration, natural English time phrasing, error chime |
+| [`voice_data.h`](voice_data.h) | Auto-generated `PROGMEM` 16 kHz mono IMA ADPCM voice pack (31 words, ~292 KiB Flash) |
 
-## Sunrise Algorithm
+## Controls & Behavior
 
-1. **5-stop color gradient in linear light:** transitions from deep red `(255, 12, 0)` → red-orange `(255, 45, 0)` → orange `(255, 110, 15)` → gold `(255, 170, 70)` → warm white `(255, 205, 130)` by converting sRGB stops with `pow(c / 255, 2.2)` before interpolating.
-2. **Perceptual brightness curve:** scales intensity by `p^2.2 * (maxPercent / 100)` so perceived luminance ramps smoothly from 0% to target brightness.
-3. **Golden-ratio spatial dithering:** fractional PWM values are distributed across pixels using `fmod(i * 0.6180339, 1.0)` thresholds, so individual LEDs turn on gently at the very start of dawn instead of jumping all 117 pixels at once.
-4. **Sub-second interpolation:** reads integer seconds from the DS3231 and interpolates fractional seconds with `millis()`, updating the strip at ~50 FPS during the ramp.
-5. **Power-loss recovery:** brightness and color are computed statelessly from the current RTC time, so a brief power cut mid-sunrise resumes at the exact right level.
-6. **RTC fault safeguard:** if the DS3231 is missing, reports `lostPower()`, or returns an invalid date (`year < 2025`), the alarm is suppressed and pixel `0` blinks dim red for 200 ms every 3 s until the time is set.
+### Rotary Encoder (`KY-040`)
+
+- **Short press (`< 600 ms`):**
+  - If sunrise ramp or alarm hold is active → **dismisses the alarm** for today and turns the strip OFF.
+  - If strip is OFF → turns on **Manual Lamp mode** at a gentle, dim warm default (`DEF_LAMP_LEVEL = 20%`, never blinding in the dark).
+  - If Manual Lamp mode is active → turns the strip OFF.
+- **Rotate (while Manual Lamp is ON):** smoothly adjusts coupled warmth + brightness (`0%` ultra-dim candle amber → `20%` soft bedside glow → `50%` warm reading light → `100%` bright white capped at `maxPercent`). Rotation is ignored while OFF to prevent accidental bumps at night.
+- **Long press (`≥ 600 ms`):** speaks the current RTC time in English over I2S (e.g., *"It's three forty two A M"*) without changing the lamp state (works even when the strip stays dark). Plays a two-tone descending chime if the RTC is unset/invalid.
+
+### Sunrise Alarm
+
+- **Default schedule:** 30-minute sunrise ramp (`06:30` → `07:00`) using 5 linear-light color stops, `p^2.2` perceptual brightness, and golden-ratio spatial dithering at ~50 FPS.
+- **Hold until dismissed:** upon reaching peak brightness at `07:00`, the lamp stays on in `MODE_ALARM_HOLD` indefinitely until you press the encoder button (or send Serial `M` / `X`).
+- **Max brightness cap:** `70%` (~3.1 A peak warm white) to keep a 5 V 4 A PSU safe.
+- **RTC fault safeguard:** if the DS3231 is missing or lost power, the alarm is suppressed and pixel `0` blinks dim red for 200 ms every 3 s until time is set via `T`.
 
 ## Building & Flashing
 
 ### Board & Libraries
 
 - **Board package:** ESP8266 (`esp8266:esp8266:nodemcuv2`)
-- **Libraries:**
+- **External libraries:**
   - `RTClib` (Adafruit)
-  - `Adafruit NeoPixel`
-
-### Arduino IDE
-
-1. Install the **esp8266** board core via Boards Manager (`https://arduino.esp8266.com/stable/package_esp8266com_index.json`).
-2. Select **NodeMCU 1.0 (ESP-12E Module)**.
-3. Install `RTClib` and `Adafruit NeoPixel` from Library Manager.
-4. Open `firmware/SunriseAlarm/SunriseAlarm.ino` and click **Upload**.
+  - `Adafruit NeoPixel` (Adafruit)
+- **Built-in core headers used:** `ESP8266WiFi`, `Wire`, `EEPROM`, `core_esp8266_i2s.h` (no third-party audio or encoder libraries required).
 
 ### `arduino-cli`
 
@@ -43,7 +46,7 @@ Current working Arduino sketch for the NodeMCU ESP8266 bedside sunrise alarm lam
 arduino-cli compile --fqbn esp8266:esp8266:nodemcuv2 -u -p COMx firmware/SunriseAlarm
 ```
 
-Replace `COMx` (or `/dev/ttyUSB0`) with your serial port. On Windows with a CH340 clone chip, see [docs/troubleshooting.md](../../docs/troubleshooting.md) if port configuration fails.
+Replace `COMx` (or `/dev/ttyUSB0`) with your serial port.
 
 ## Serial CLI Reference
 
@@ -51,12 +54,24 @@ Open Serial Monitor at **115200 baud** with **Newline (`\n`)** line ending.
 
 | Command | Example | Description |
 | --- | --- | --- |
-| `S` | `S` | Print RTC time, temperature, alarm schedule, and clock validity status. |
-| `T YYYY-MM-DD HH:MM:SS` | `T 2026-12-10 07:00:00` | Set the DS3231 RTC time and clear the oscillator-stop fault flag (`OSF`). |
+| `S` | `S` | Print RTC time, temperature, alarm schedule, mode, lamp level, and voice volume. |
+| `T YYYY-MM-DD HH:MM:SS` | `T 2026-12-11 20:00:00` | Set the DS3231 RTC time and clear `OSF`. |
 | `A HH:MM min` | `A 07:00 30` | Set alarm time (`HH:MM`) and sunrise duration (`1..180` min); saved to EEPROM. |
-| `A DEF` | `A DEF` | Restore default alarm (`07:00`, `30` min) and max brightness (`70%`) to EEPROM. |
+| `A DEF` | `A DEF` | Restore all default settings to EEPROM. |
 | `B %` | `B 70` | Set max brightness cap (`1..100%`); saved to EEPROM. |
-| `P sec` | `P 60` | Run an accelerated sunrise preview over `sec` seconds (default `60` s, min `5` s). |
-| `X` | `X` | Stop the accelerated sunrise preview immediately. |
+| `L [0..100\|OFF]` | `L 35` / `L OFF` | Turn manual lamp on at level `0..100%` (or `DEF_LAMP_LEVEL` if omitted) or turn off. |
+| `V %` | `V 50` | Set voice volume (`1..100%`); saved to EEPROM. |
+| `F 12\|24` | `F 12` | Set spoken English time format (`12` = AM/PM + midnight/noon, `24` = 24-hour). |
+| `SAY [HH:MM]` | `SAY` / `SAY 03:42` | Speak the current RTC time or a test time over I2S. |
+| `M` | `M` | Dismiss active sunrise ramp or alarm hold. |
+| `P sec` | `P 30` | Run an accelerated sunrise preview over `sec` seconds (default `60` s, min `5` s). |
+| `X` | `X` | Stop preview or turn off active alarm hold. |
 
-> Note: Serial prompts and status messages inside `SunriseAlarm.ino` are currently printed in Russian.
+## Regenerating the English Voice Pack (`tools/`)
+
+`voice_data.h` is pre-generated and committed so the sketch compiles out of the box. To regenerate it with another Windows SAPI5 voice or speech rate:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools/render_tts_windows.ps1 -OutDir .\tmp_wavs -Rate -1
+python tools/generate_voice_header.py --wav-dir .\tmp_wavs --out firmware/SunriseAlarm/voice_data.h
+```

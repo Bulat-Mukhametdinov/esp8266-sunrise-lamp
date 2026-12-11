@@ -1,26 +1,28 @@
 /*
-  Будильник-рассвет: NodeMCU ESP8266 + DS3231 (HW-084) + WS2812B x117
+  esp8266-sunrise-lamp v0.2
+  NodeMCU ESP8266 + DS3231 (HW-084) + WS2812B x117 + KY-040 + MAX98357A
 
-  Подключение:
-    RTC  SCL -> D1 (GPIO5), SDA -> D2 (GPIO4), VCC -> 3V3, GND -> GND
-    Лента DIN -> D4 (GPIO2) через резистор 330-470 Ом, питание ленты от отдельного БП 5 В,
-    GND ленты и GND платы обязательно соединить.
+  See pins.h and hardware/wiring.md for complete pinout and power notes.
 
-  Логика: за SUNRISE_MIN минут до будильника лента плавно разгорается
-  (тёмно-красный -> оранжевый -> тёплый белый), после будильника горит ещё HOLD_MIN минут
-  на полной яркости и гаснет (по умолчанию 06:30 -> 07:00 -> гаснет в 07:05).
-  Если часы сбиты (RTC терял питание) — будильник не срабатывает, а первый светодиод
-  раз в 3 с тускло мигает красным, пока время не задано командой T.
-  Состояние каждый раз вычисляется по времени RTC, поэтому после пропадания питания
-  посреди рассвета лента продолжит с правильной яркости.
+  Controls (KY-040 Rotary Encoder):
+    - Short press : Toggle manual lamp (starts dim & warm at DEF_LAMP_LEVEL),
+                    or dismiss active sunrise/alarm hold.
+    - Rotate (on) : Coupled warmth + brightness adjustment (dim warm amber <-> bright white).
+    - Long press  : Speak current time in English over I2S (works even while lamp is OFF).
 
-  Команды через Serial (115200, окончание строки \n):
-    S                       — статус
-    T 2026-11-09 07:00:00   — установить время RTC
-    A 07:00 30              — будильник 07:00, рассвет 30 мин (сохраняется в EEPROM)
-    A DEF                   — вернуть будильник/яркость к значениям из прошивки
-    B 70                    — максимальная яркость, % (сохраняется)
-    P 60                    — показать весь рассвет ускоренно за 60 с (X — прервать)
+  Serial CLI (115200 baud, Newline):
+    S                       - print status
+    T YYYY-MM-DD HH:MM:SS   - set DS3231 RTC time
+    A HH:MM min             - set alarm time and sunrise ramp duration (saved to EEPROM)
+    A DEF                   - restore default settings
+    B %                     - set max brightness cap 1..100% (saved to EEPROM)
+    L [0..100|OFF]          - manual lamp level or turn off
+    V %                     - set voice volume 1..100% (saved to EEPROM)
+    F 12|24                 - set spoken time format 12h AM/PM or 24h (saved to EEPROM)
+    SAY [HH:MM]             - speak current RTC time (or test specific HH:MM)
+    M                       - dismiss active sunrise/alarm
+    P sec                   - preview full sunrise over sec seconds (X to stop)
+    X                       - stop preview / turn off alarm hold
 */
 
 #include <ESP8266WiFi.h>
@@ -29,63 +31,106 @@
 #include <Adafruit_NeoPixel.h>
 #include <EEPROM.h>
 
-// ===================== Настройки по умолчанию =====================
-#define LED_PIN    D4
-#define LED_COUNT  117
+#include "pins.h"
+#include "encoder.h"
+#include "voice.h"
 
-const uint8_t  DEF_ALARM_HOUR  = 7;
-const uint8_t  DEF_ALARM_MIN   = 0;
-const uint16_t DEF_SUNRISE_MIN = 30;   // длительность рассвета, мин
-const uint8_t  DEF_MAX_PERCENT = 70;   // потолок яркости, % (бережёт БП: 100% ~ 4 А)
-const uint16_t HOLD_MIN        = 5;    // сколько минут гореть после будильника (0 = погаснуть ровно в срок)
-// ==================================================================
-
-// Цвета по ходу рассвета (позиция 0..1, R, G, B в sRGB)
+// ===================== Color Curves =====================
 struct ColorStop { float pos; uint8_t r, g, b; };
-const ColorStop STOPS[] = {
-  {0.00f, 255,  12,   0},   // тёмно-красный
-  {0.30f, 255,  45,   0},   // красно-оранжевый
-  {0.60f, 255, 110,  15},   // оранжевый
-  {0.85f, 255, 170,  70},   // золотистый
-  {1.00f, 255, 205, 130},   // тёплый белый
-};
-const int NSTOPS = sizeof(STOPS) / sizeof(STOPS[0]);
 
+// Sunrise gradient (progress 0..1)
+const ColorStop SUNRISE_STOPS[] = {
+  {0.00f, 255,  12,   0},   // deep red
+  {0.30f, 255,  45,   0},   // red-orange
+  {0.60f, 255, 110,  15},   // orange
+  {0.85f, 255, 170,  70},   // golden
+  {1.00f, 255, 205, 130},   // warm white
+};
+const int N_SUNRISE_STOPS = sizeof(SUNRISE_STOPS) / sizeof(SUNRISE_STOPS[0]);
+
+// Manual lamp gradient: coupled warmth + brightness (level 0..1)
+// Low = cozy dim candle amber; default (0.20) = gentle bedside glow; High = bright neutral white
+const ColorStop LAMP_STOPS[] = {
+  {0.00f, 255,  70,   8},   // candle amber
+  {0.20f, 255, 115,  25},   // soft bedside glow (default turn-on)
+  {0.50f, 255, 165,  65},   // warm reading light
+  {0.80f, 255, 215, 150},   // soft neutral white
+  {1.00f, 255, 245, 230},   // bright crisp white
+};
+const int N_LAMP_STOPS = sizeof(LAMP_STOPS) / sizeof(LAMP_STOPS[0]);
+
+// ===================== Persistent Settings =====================
 struct Settings {
   uint32_t magic;
-  uint8_t  alarmHour, alarmMin;
+  uint8_t  alarmHour;
+  uint8_t  alarmMin;
   uint16_t sunriseMin;
   uint8_t  maxPercent;
+  uint8_t  volume;
+  uint8_t  use24h;
 };
-const uint32_t MAGIC = 0x53554E31;  // "SUN1"
+const uint32_t MAGIC = 0x53554E32;  // "SUN2"
 
-Adafruit_NeoPixel strip(LED_COUNT, LED_PIN, NEO_GRB + NEO_KHZ800);
+enum LampMode : uint8_t {
+  MODE_OFF = 0,
+  MODE_MANUAL,
+  MODE_SUNRISE_RAMP,
+  MODE_ALARM_HOLD,
+};
+
+Adafruit_NeoPixel strip(LED_COUNT, PIN_LED_DATA, NEO_GRB + NEO_KHZ800);
 RTC_DS3231 rtc;
 Settings cfg;
+
 bool rtcOk = false;
-bool clockBad = true;        // время RTC недостоверно — будильник не работает, мигает индикатор
+bool clockBad = true;
 uint32_t lastRtcProbeMs = 0;
 
-// Субсекундная интерполяция: RTC даёт целые секунды, millis() — доли
+// Sub-second RTC interpolation
 int      lastRtcSec = -1;
 uint32_t secStartMs = 0;
 uint32_t lastRtcReadMs = 0;
 DateTime nowDt;
 
-// Ускоренный просмотр
+// Lamp & alarm state
+LampMode mode = MODE_OFF;
+int16_t  lampLevel = DEF_LAMP_LEVEL; // 0..100
+uint32_t activeAlarmUnix = 0;
+uint32_t dismissedAlarmUnix = 0;
+
+// Accelerated sunrise preview
 bool     previewOn = false;
 uint32_t previewStartMs = 0, previewLenMs = 0;
 
-float    lastLevel = -1;
+float    lastRenderedVal = -1.0f;
+LampMode lastRenderedMode = MODE_OFF;
 uint32_t lastShowMs = 0, lastLogMs = 0;
 String   rxLine;
 
-// ------------------------------------------------------------------
+// Forward declarations
+static inline bool validDt(const DateTime &d);
+
+// ===================== EEPROM Helpers =====================
+void loadDefaults() {
+  cfg = {
+    MAGIC,
+    DEF_ALARM_HOUR,
+    DEF_ALARM_MIN,
+    DEF_SUNRISE_MIN,
+    DEF_MAX_PERCENT,
+    DEF_VOLUME,
+    DEF_USE_24H ? 1 : 0
+  };
+}
+
 void loadSettings() {
   EEPROM.get(0, cfg);
   if (cfg.magic != MAGIC || cfg.alarmHour > 23 || cfg.alarmMin > 59 ||
-      cfg.sunriseMin < 1 || cfg.sunriseMin > 180 || cfg.maxPercent < 1 || cfg.maxPercent > 100) {
-    cfg = {MAGIC, DEF_ALARM_HOUR, DEF_ALARM_MIN, DEF_SUNRISE_MIN, DEF_MAX_PERCENT};
+      cfg.sunriseMin < 1 || cfg.sunriseMin > 180 ||
+      cfg.maxPercent < 1 || cfg.maxPercent > 100 ||
+      cfg.volume < 1 || cfg.volume > 100 ||
+      cfg.use24h > 1) {
+    loadDefaults();
   }
 }
 
@@ -94,41 +139,48 @@ void saveSettings() {
   EEPROM.commit();
 }
 
+// ===================== Color & Rendering =====================
 static inline float srgbToLinear(uint8_t c) { return powf(c / 255.0f, 2.2f); }
 
-// Яркость/цвет для прогресса p (0..1). Результат — линейные доли ШИМ 0..1 по каналам.
-void sunriseColor(float p, float &r, float &g, float &b) {
+void evalGradient(const ColorStop* stops, int nStops, float p, float &cr, float &cg, float &cb) {
   int i = 0;
-  while (i < NSTOPS - 2 && p > STOPS[i + 1].pos) i++;
-  float t = (p - STOPS[i].pos) / (STOPS[i + 1].pos - STOPS[i].pos);
-  t = constrain(t, 0.0f, 1.0f);
-  // интерполяция в линейном пространстве
-  float cr = srgbToLinear(STOPS[i].r) + (srgbToLinear(STOPS[i + 1].r) - srgbToLinear(STOPS[i].r)) * t;
-  float cg = srgbToLinear(STOPS[i].g) + (srgbToLinear(STOPS[i + 1].g) - srgbToLinear(STOPS[i].g)) * t;
-  float cb = srgbToLinear(STOPS[i].b) + (srgbToLinear(STOPS[i + 1].b) - srgbToLinear(STOPS[i].b)) * t;
-  // воспринимаемая яркость растёт равномерно -> физическая ~ p^2.2
+  while (i < nStops - 2 && p > stops[i + 1].pos) i++;
+  float span = stops[i + 1].pos - stops[i].pos;
+  float t = (span > 0.0f) ? constrain((p - stops[i].pos) / span, 0.0f, 1.0f) : 0.0f;
+  cr = srgbToLinear(stops[i].r) + (srgbToLinear(stops[i + 1].r) - srgbToLinear(stops[i].r)) * t;
+  cg = srgbToLinear(stops[i].g) + (srgbToLinear(stops[i + 1].g) - srgbToLinear(stops[i].g)) * t;
+  cb = srgbToLinear(stops[i].b) + (srgbToLinear(stops[i + 1].b) - srgbToLinear(stops[i].b)) * t;
+}
+
+void sunriseColor(float p, float &r, float &g, float &b) {
+  float cr, cg, cb;
+  evalGradient(SUNRISE_STOPS, N_SUNRISE_STOPS, p, cr, cg, cb);
   float k = powf(p, 2.2f) * cfg.maxPercent / 100.0f;
   r = cr * k; g = cg * k; b = cb * k;
 }
 
-// Пространственный дизеринг: дробная часть уровня распределяется по пикселям,
-// поэтому в самом начале загораются отдельные светодиоды, а не вся лента скачком.
+void manualLampColor(float level01, float &r, float &g, float &b) {
+  float cr, cg, cb;
+  evalGradient(LAMP_STOPS, N_LAMP_STOPS, level01, cr, cg, cb);
+  // Smooth perceptual curve with a gentle 3% floor so level 0 stays a subtle nightlight
+  float perceived = 0.03f + 0.97f * powf(level01, 2.0f);
+  float k = perceived * cfg.maxPercent / 100.0f;
+  r = cr * k; g = cg * k; b = cb * k;
+}
+
 static inline uint8_t ditherChannel(float v, float threshold) {
   float x = v * 255.0f;
-  if (x <= 0) return 0;
-  if (x >= 255) return 255;
+  if (x <= 0.0f) return 0;
+  if (x >= 255.0f) return 255;
   uint8_t n = (uint8_t)x;
   return (x - n > threshold) ? n + 1 : n;
 }
 
-void render(float p) {
-  if (p <= 0) {
+void renderRGB(float r, float g, float b) {
+  if (r <= 0.0f && g <= 0.0f && b <= 0.0f) {
     strip.clear();
   } else {
-    float r, g, b;
-    sunriseColor(p, r, g, b);
     for (int i = 0; i < LED_COUNT; i++) {
-      // равномерно «перемешанные» пороги по золотому сечению
       float th = fmodf(i * 0.6180339f, 1.0f);
       strip.setPixelColor(i, ditherChannel(r, th), ditherChannel(g, th), ditherChannel(b, th));
     }
@@ -136,38 +188,81 @@ void render(float p) {
   strip.show();
 }
 
-// Прогресс рассвета. nowSec — целые секунды с полуночи по RTC, frac — доля текущей секунды.
-// Включение/выключение решается по целым секундам RTC, frac только сглаживает яркость.
-// 0 = выключено (в том числе ровно в момент будильника).
-float progressAt(int32_t nowSec, float frac) {
-  const int32_t DAY = 86400;
-  int32_t alarmSec = cfg.alarmHour * 3600L + cfg.alarmMin * 60L;
-  int32_t window = cfg.sunriseMin * 60L;
-  int32_t untilAlarm = (alarmSec - nowSec + DAY) % DAY;   // [0, 86400)
-  int32_t sinceAlarm = (nowSec - alarmSec + DAY) % DAY;
-  if (HOLD_MIN > 0 && sinceAlarm < HOLD_MIN * 60L) return 1.0f;
-  if (untilAlarm > 0 && untilAlarm <= window) return 1.0f - (untilAlarm - frac) / window;
-  return 0;
+// ===================== Time & Status Printing =====================
+void printTime(const DateTime &d) {
+  Serial.printf("%04d-%02d-%02d %02d:%02d:%02d",
+                d.year(), d.month(), d.day(), d.hour(), d.minute(), d.second());
 }
 
-void printTime(const DateTime &d) {
-  Serial.printf("%04d-%02d-%02d %02d:%02d:%02d", d.year(), d.month(), d.day(), d.hour(), d.minute(), d.second());
+const char* modeName(LampMode m) {
+  switch (m) {
+    case MODE_OFF:          return "OFF";
+    case MODE_MANUAL:       return "MANUAL";
+    case MODE_SUNRISE_RAMP: return "SUNRISE_RAMP";
+    case MODE_ALARM_HOLD:   return "ALARM_HOLD (button to dismiss)";
+    default:                return "UNKNOWN";
+  }
 }
 
 void printStatus() {
-  Serial.print(F("Время RTC: "));
-  if (rtcOk) printTime(rtc.now()); else Serial.print(F("RTC НЕ НАЙДЕН"));
+  Serial.print(F("RTC time: "));
+  if (rtcOk) printTime(rtc.now()); else Serial.print(F("NOT FOUND"));
   int startMin = (cfg.alarmHour * 60 + cfg.alarmMin - cfg.sunriseMin + 1440) % 1440;
-  Serial.printf("\nБудильник: %02d:%02d, рассвет %u мин (начало %02d:%02d), макс. яркость %u%%, после будильника гореть %u мин\n",
-                cfg.alarmHour, cfg.alarmMin, cfg.sunriseMin, startMin / 60, startMin % 60, cfg.maxPercent, HOLD_MIN);
-  if (rtcOk) Serial.printf("Температура RTC: %.2f C\n", rtc.getTemperature());
-  Serial.println(clockBad || !rtcOk ? F("Часы: НЕДОСТОВЕРНЫ — будильник отключён, задайте время командой T")
-                                    : F("Часы: OK"));
+  Serial.printf("\nAlarm: %02d:%02d, sunrise %u min (starts %02d:%02d), hold until dismissed\n",
+                cfg.alarmHour, cfg.alarmMin, cfg.sunriseMin, startMin / 60, startMin % 60);
+  Serial.printf("Mode: %s | Lamp level: %d%% | Max cap: %u%% | Voice vol: %u%% (%s)\n",
+                modeName(mode), (int)lampLevel, cfg.maxPercent, cfg.volume,
+                cfg.use24h ? "24h" : "12h");
+  if (rtcOk) Serial.printf("RTC temp: %.2f C\n", rtc.getTemperature());
+  Serial.println(clockBad || !rtcOk
+                 ? F("Clock: INVALID — alarm disabled until time is set with T")
+                 : F("Clock: OK"));
 }
 
+// ===================== Alarm Dismiss & Speech =====================
+void dismissAlarm() {
+  if (activeAlarmUnix != 0) {
+    dismissedAlarmUnix = activeAlarmUnix;
+  }
+  mode = MODE_OFF;
+  Serial.println(F(">>> Alarm dismissed by user"));
+}
+
+void triggerVoiceTime() {
+  if (rtcOk && !clockBad && validDt(nowDt)) {
+    Serial.print(F("Speaking time: "));
+    printTime(nowDt);
+    Serial.println();
+    speakTime(nowDt.hour(), nowDt.minute(), cfg.volume, cfg.use24h != 0);
+  } else {
+    Serial.println(F("Speaking error tone (RTC invalid/missing)"));
+    speakClockError(cfg.volume);
+  }
+}
+
+// ===================== Serial CLI =====================
 void handleCommand(String s) {
   s.trim();
   if (s.length() == 0) return;
+
+  String upper = s;
+  upper.toUpperCase();
+
+  if (upper.startsWith("SAY")) {
+    String arg = s.substring(3);
+    arg.trim();
+    int h, m;
+    if (arg.length() == 0) {
+      triggerVoiceTime();
+    } else if (sscanf(arg.c_str(), "%d:%d", &h, &m) == 2 && h >= 0 && h < 24 && m >= 0 && m < 60) {
+      Serial.printf("Speaking test time %02d:%02d\n", h, m);
+      speakTime((uint8_t)h, (uint8_t)m, cfg.volume, cfg.use24h != 0);
+    } else {
+      Serial.println(F("Usage: SAY  or  SAY HH:MM"));
+    }
+    return;
+  }
+
   char c = toupper(s[0]);
   String arg = s.substring(1);
   arg.trim();
@@ -178,73 +273,144 @@ void handleCommand(String s) {
     int Y, M, D, h, m, sec;
     if (sscanf(arg.c_str(), "%d-%d-%d %d:%d:%d", &Y, &M, &D, &h, &m, &sec) == 6 &&
         validDt(DateTime(Y, M, D, h, m, sec))) {
-      rtc.adjust(DateTime(Y, M, D, h, m, sec));   // заодно сбрасывает флаг OSF
+      rtc.adjust(DateTime(Y, M, D, h, m, sec));
       nowDt = rtc.now();
       lastRtcSec = nowDt.second();
       secStartMs = millis();
       clockBad = false;
-      Serial.print(F("OK время установлено: ")); printTime(rtc.now()); Serial.println();
-    } else Serial.println(F("Формат: T 2026-11-09 07:00:00"));
+      Serial.print(F("OK time set: ")); printTime(nowDt); Serial.println();
+    } else {
+      Serial.println(F("Format: T 2026-12-11 20:00:00"));
+    }
   } else if (c == 'A') {
     int h, m, d;
     if (arg.equalsIgnoreCase("DEF")) {
-      cfg = {MAGIC, DEF_ALARM_HOUR, DEF_ALARM_MIN, DEF_SUNRISE_MIN, DEF_MAX_PERCENT};
+      loadDefaults();
       saveSettings();
-      Serial.println(F("OK настройки по умолчанию"));
+      Serial.println(F("OK defaults restored"));
       printStatus();
-    } else if (sscanf(arg.c_str(), "%d:%d %d", &h, &m, &d) == 3 && h >= 0 && h < 24 && m >= 0 && m < 60 && d >= 1 && d <= 180) {
-      cfg.alarmHour = h; cfg.alarmMin = m; cfg.sunriseMin = d;
+    } else if (sscanf(arg.c_str(), "%d:%d %d", &h, &m, &d) == 3 &&
+               h >= 0 && h < 24 && m >= 0 && m < 60 && d >= 1 && d <= 180) {
+      cfg.alarmHour = h;
+      cfg.alarmMin = m;
+      cfg.sunriseMin = d;
+      dismissedAlarmUnix = 0;
       saveSettings();
-      Serial.println(F("OK будильник сохранён"));
+      Serial.println(F("OK alarm saved"));
       printStatus();
-    } else Serial.println(F("Формат: A 07:00 30   или   A DEF"));
+    } else {
+      Serial.println(F("Format: A 07:00 30  or  A DEF"));
+    }
   } else if (c == 'B') {
     int b = arg.toInt();
-    if (b >= 1 && b <= 100) { cfg.maxPercent = b; saveSettings(); Serial.printf("OK макс. яркость %d%%\n", b); }
-    else Serial.println(F("Формат: B 70  (1..100)"));
+    if (b >= 1 && b <= 100) {
+      cfg.maxPercent = b;
+      saveSettings();
+      Serial.printf("OK max brightness %d%%\n", b);
+    } else {
+      Serial.println(F("Format: B 70  (1..100)"));
+    }
+  } else if (c == 'L') {
+    if (arg.equalsIgnoreCase("OFF")) {
+      mode = MODE_OFF;
+      Serial.println(F("OK lamp OFF"));
+    } else if (arg.length() == 0) {
+      lampLevel = DEF_LAMP_LEVEL;
+      mode = MODE_MANUAL;
+      Serial.printf("OK manual lamp ON (level %d%%)\n", (int)lampLevel);
+    } else {
+      int lvl = arg.toInt();
+      if (lvl >= 0 && lvl <= 100) {
+        lampLevel = lvl;
+        mode = MODE_MANUAL;
+        Serial.printf("OK manual lamp level %d%%\n", (int)lampLevel);
+      } else {
+        Serial.println(F("Format: L [0..100|OFF]"));
+      }
+    }
+  } else if (c == 'V') {
+    int v = arg.toInt();
+    if (v >= 1 && v <= 100) {
+      cfg.volume = v;
+      saveSettings();
+      Serial.printf("OK voice volume %d%%\n", v);
+    } else {
+      Serial.println(F("Format: V 50  (1..100)"));
+    }
+  } else if (c == 'F') {
+    int fmt = arg.toInt();
+    if (fmt == 12 || fmt == 24) {
+      cfg.use24h = (fmt == 24) ? 1 : 0;
+      saveSettings();
+      Serial.printf("OK voice format %dh\n", fmt);
+    } else {
+      Serial.println(F("Format: F 12  or  F 24"));
+    }
+  } else if (c == 'M') {
+    if (mode == MODE_SUNRISE_RAMP || mode == MODE_ALARM_HOLD) {
+      dismissAlarm();
+    } else {
+      Serial.println(F("No active alarm to dismiss"));
+    }
   } else if (c == 'P') {
     int sec = arg.toInt();
     if (sec < 5) sec = 60;
-    previewOn = true; previewStartMs = millis(); previewLenMs = sec * 1000UL;
-    Serial.printf("Просмотр рассвета за %d с\n", sec);
+    previewOn = true;
+    previewStartMs = millis();
+    previewLenMs = (uint32_t)sec * 1000UL;
+    Serial.printf("Sunrise preview over %d s\n", sec);
   } else if (c == 'X') {
     previewOn = false;
-    Serial.println(F("Просмотр остановлен"));
+    if (mode == MODE_SUNRISE_RAMP || mode == MODE_ALARM_HOLD) {
+      dismissAlarm();
+    } else {
+      mode = MODE_OFF;
+    }
+    Serial.println(F("Stopped"));
   } else {
-    Serial.println(F("Команды: S | T YYYY-MM-DD HH:MM:SS | A HH:MM мин | A DEF | B % | P сек | X"));
+    Serial.println(F("Commands: S | T YYYY-MM-DD HH:MM:SS | A HH:MM min | A DEF | B % | L [0..100|OFF] | V % | F 12|24 | SAY [HH:MM] | M | P sec | X"));
   }
 }
 
 void readSerial() {
   while (Serial.available()) {
     char ch = Serial.read();
-    if (ch == '\n' || ch == '\r') { handleCommand(rxLine); rxLine = ""; }
-    else if (rxLine.length() < 64) rxLine += ch;
+    if (ch == '\n' || ch == '\r') {
+      handleCommand(rxLine);
+      rxLine = "";
+    } else if (rxLine.length() < 64) {
+      rxLine += ch;
+    }
   }
 }
 
+// ===================== RTC Probe & Validation =====================
 static inline bool validDt(const DateTime &d) {
-  return d.year() >= 2025 && d.year() < 2100 && d.month() >= 1 && d.month() <= 12 &&
-         d.day() >= 1 && d.day() <= 31 && d.hour() < 24 && d.minute() < 60 && d.second() < 60;
+  return d.year() >= 2025 && d.year() < 2100 &&
+         d.month() >= 1 && d.month() <= 12 &&
+         d.day() >= 1 && d.day() <= 31 &&
+         d.hour() < 24 && d.minute() < 60 && d.second() < 60;
 }
 
-// Поиск RTC и проверка достоверности времени (при старте и повторно, если RTC не отвечал)
 void probeRtc() {
   rtcOk = rtc.begin();
   if (!rtcOk) {
-    Serial.println(F("ОШИБКА: DS3231 не найден на D1/D2"));
+    Serial.println(F("ERROR: DS3231 not found on D1/D2"));
     return;
   }
   DateTime d = rtc.now();
   if (rtc.lostPower() || !validDt(d)) {
     clockBad = true;
-    Serial.println(F("ВНИМАНИЕ: RTC терял питание / время недостоверно. Будильник отключён до установки времени командой T. Проверьте батарейку!"));
+    Serial.println(F("WARNING: RTC lost power / invalid time. Alarm disabled until set via T."));
   } else {
     clockBad = false;
+    nowDt = d;
+    lastRtcSec = d.second();
+    secStartMs = millis();
   }
 }
 
-// ------------------------------------------------------------------
+// ===================== Setup & Main Loop =====================
 void setup() {
   strip.begin();
   strip.clear();
@@ -254,14 +420,17 @@ void setup() {
   WiFi.mode(WIFI_OFF);
   WiFi.forceSleepBegin();
 
+  voiceInit();
+  encoderInit();
+
   Serial.begin(115200);
   delay(200);
-  Serial.println(F("\n\n=== Будильник-рассвет ==="));
+  Serial.println(F("\n\n=== esp8266-sunrise-lamp v0.2 ==="));
 
   EEPROM.begin(sizeof(Settings));
   loadSettings();
 
-  Wire.begin(D2, D1);  // SDA, SCL
+  Wire.begin(PIN_RTC_SDA, PIN_RTC_SCL);
   probeRtc();
   printStatus();
 }
@@ -270,6 +439,7 @@ void loop() {
   readSerial();
   uint32_t ms = millis();
 
+  // 1. Poll RTC periodically
   if (!rtcOk && ms - lastRtcProbeMs >= 5000) {
     lastRtcProbeMs = ms;
     probeRtc();
@@ -278,39 +448,127 @@ void loop() {
   if (rtcOk && ms - lastRtcReadMs >= 50) {
     lastRtcReadMs = ms;
     DateTime d = rtc.now();
-    if (validDt(d)) {   // сбойное чтение по I2C просто пропускаем
+    if (validDt(d)) {
       nowDt = d;
-      if (nowDt.second() != lastRtcSec) { lastRtcSec = nowDt.second(); secStartMs = ms; }
+      if (nowDt.second() != lastRtcSec) {
+        lastRtcSec = nowDt.second();
+        secStartMs = ms;
+      }
     }
   }
 
-  float p;
+  // 2. Handle rotary encoder button & rotation
+  EncoderButtonEvent btn = encoderPollButton(ms);
+  int16_t detents = encoderReadDetents();
+
+  if (btn == ENC_BTN_LONG) {
+    triggerVoiceTime();
+  } else if (btn == ENC_BTN_SHORT) {
+    if (previewOn) {
+      previewOn = false;
+      Serial.println(F("Preview cancelled"));
+    } else if (mode == MODE_SUNRISE_RAMP || mode == MODE_ALARM_HOLD) {
+      dismissAlarm();
+    } else if (mode == MODE_OFF) {
+      lampLevel = DEF_LAMP_LEVEL;
+      mode = MODE_MANUAL;
+      Serial.printf(">>> Manual lamp ON (level %d%%)\n", (int)lampLevel);
+    } else {
+      mode = MODE_OFF;
+      Serial.println(F(">>> Manual lamp OFF"));
+    }
+  }
+
+  if (detents != 0 && mode == MODE_MANUAL) {
+    lampLevel = constrain((int)lampLevel + detents * 4, 0, 100);
+  }
+
+  // 3. Evaluate alarm schedule (stays in MODE_ALARM_HOLD until dismissed)
+  float renderVal = 0.0f;
+  bool forceUpdate = false;
+
   if (previewOn) {
     uint32_t el = ms - previewStartMs;
-    if (el >= previewLenMs) { previewOn = false; p = 0; Serial.println(F("Просмотр окончен")); }
-    else p = (float)el / previewLenMs;
-  } else if (rtcOk && !clockBad && lastRtcSec >= 0) {
-    float frac = min((ms - secStartMs) / 1000.0f, 0.99f);
-    int32_t nowSec = nowDt.hour() * 3600L + nowDt.minute() * 60L + nowDt.second();
-    p = progressAt(nowSec, frac);
-  } else {
-    p = 0;
-  }
-
-  // ~50 кадров/с во время рассвета; в покое обновляем раз в 2 с (защита от помех на линии)
-  bool active = p > 0;
-  if ((active && ms - lastShowMs >= 20) || (!active && (lastLevel > 0 || ms - lastShowMs >= 2000))) {
-    render(p);
-    lastShowMs = ms;
-    if (active != (lastLevel > 0)) {
-      Serial.print(active ? F(">>> Рассвет начался ") : F(">>> Лента выключена "));
-      if (rtcOk) printTime(nowDt);
-      Serial.println();
+    if (el >= previewLenMs) {
+      previewOn = false;
+      renderVal = 0.0f;
+      Serial.println(F("Preview finished"));
+    } else {
+      renderVal = (float)el / previewLenMs;
     }
-    lastLevel = p;
+  } else if (rtcOk && !clockBad && lastRtcSec >= 0) {
+    const int32_t DAY = 86400L;
+    int32_t nowSec = nowDt.hour() * 3600L + nowDt.minute() * 60L + nowDt.second();
+    int32_t alarmSec = cfg.alarmHour * 3600L + cfg.alarmMin * 60L;
+    int32_t window = cfg.sunriseMin * 60L;
+    int32_t untilAlarm = (alarmSec - nowSec + DAY) % DAY; // [0, 86400)
+    uint32_t nowUnix = nowDt.unixtime();
+    uint32_t targetUnix = nowUnix + (uint32_t)untilAlarm;
+
+    if (mode == MODE_ALARM_HOLD) {
+      renderVal = 1.0f;
+    } else if (untilAlarm == 0) {
+      if (nowUnix != dismissedAlarmUnix) {
+        activeAlarmUnix = nowUnix;
+        mode = MODE_ALARM_HOLD;
+        renderVal = 1.0f;
+        Serial.print(F(">>> Alarm peak reached — holding until button press "));
+        printTime(nowDt);
+        Serial.println();
+      }
+    } else if (untilAlarm <= window) {
+      if (targetUnix != dismissedAlarmUnix) {
+        if (mode != MODE_SUNRISE_RAMP) {
+          activeAlarmUnix = targetUnix;
+          mode = MODE_SUNRISE_RAMP;
+          Serial.print(F(">>> Sunrise started "));
+          printTime(nowDt);
+          Serial.println();
+        }
+        float frac = min((ms - secStartMs) / 1000.0f, 0.99f);
+        renderVal = 1.0f - (untilAlarm - frac) / (float)window;
+      }
+    } else if (mode == MODE_SUNRISE_RAMP) {
+      // Crossed past activeAlarmUnix (e.g. from 23:59:59 to 00:00:01)
+      if (activeAlarmUnix != 0 && nowUnix >= activeAlarmUnix &&
+          (nowUnix - activeAlarmUnix) < 10 && activeAlarmUnix != dismissedAlarmUnix) {
+        mode = MODE_ALARM_HOLD;
+        renderVal = 1.0f;
+        Serial.println(F(">>> Alarm peak reached — holding until button press"));
+      } else {
+        mode = MODE_OFF;
+      }
+    }
+  } else if (mode == MODE_SUNRISE_RAMP || mode == MODE_ALARM_HOLD) {
+    mode = MODE_OFF;
   }
 
-  // Индикатор сбитых часов: первый светодиод тускло-красный 200 мс каждые 3 с
+  if (!previewOn && mode == MODE_MANUAL) {
+    renderVal = lampLevel / 100.0f;
+  } else if (!previewOn && mode == MODE_OFF) {
+    renderVal = 0.0f;
+  }
+
+  // 4. Render LED strip
+  bool active = previewOn || (mode != MODE_OFF);
+  if (mode != lastRenderedMode || (mode == MODE_MANUAL && renderVal != lastRenderedVal)) {
+    forceUpdate = true;
+  }
+
+  if (forceUpdate || (active && ms - lastShowMs >= 20) || (!active && ms - lastShowMs >= 2000)) {
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if (previewOn || mode == MODE_SUNRISE_RAMP || mode == MODE_ALARM_HOLD) {
+      if (renderVal > 0.0f) sunriseColor(renderVal, r, g, b);
+    } else if (mode == MODE_MANUAL) {
+      manualLampColor(renderVal, r, g, b);
+    }
+    renderRGB(r, g, b);
+    lastShowMs = ms;
+    lastRenderedVal = renderVal;
+    lastRenderedMode = mode;
+  }
+
+  // 5. RTC fault indicator: pixel 0 blinks dim red 200 ms every 3 s while OFF
   if (!active && (clockBad || !rtcOk)) {
     static bool blinkOn = false;
     bool want = (ms % 3000) < 200;
@@ -323,12 +581,10 @@ void loop() {
     }
   }
 
+  // 6. Periodic status log
   if (ms - lastLogMs >= (previewOn ? 1000 : 5000)) {
     lastLogMs = ms;
-    float r = 0, g = 0, b = 0;
-    if (p > 0) sunriseColor(p, r, g, b);
-    if (rtcOk) printTime(nowDt);
-    Serial.printf("  прогресс=%5.1f%%  RGB=(%.1f, %.1f, %.1f)%s\n", p * 100, r * 255, g * 255, b * 255,
-                  previewOn ? "  [просмотр]" : "");
+    if (rtcOk) printTime(nowDt); else Serial.print(F("NO-RTC"));
+    Serial.printf("  mode=%s  val=%5.1f%%\n", modeName(mode), renderVal * 100.0f);
   }
 }
