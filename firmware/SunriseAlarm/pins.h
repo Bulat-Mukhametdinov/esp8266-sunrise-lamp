@@ -34,5 +34,5 @@ const uint8_t  DEF_ALARM_MIN   = 0;
 const uint16_t DEF_SUNRISE_MIN = 30;    // sunrise ramp duration, minutes
 const uint8_t  DEF_MAX_PERCENT = 70;    // brightness cap, % (protects 4 A PSU)
 const uint8_t  DEF_LAMP_LEVEL  = 20;    // manual lamp turn-on default (0..100, dim & warm)
-const uint8_t  DEF_VOLUME      = 50;    // voice volume, 1..100%
+const uint8_t  DEF_VOLUME      = 100;   // voice volume, 1..100%
 const bool     DEF_USE_24H     = false; // false = 12h AM/PM English, true = 24h
